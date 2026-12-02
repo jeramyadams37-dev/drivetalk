@@ -25,12 +25,14 @@ public class MainActivity extends Activity {
   TextView out; EditText keyBox; TextToSpeech tts; SpeechRecognizer sr; AudioManager am; SharedPreferences sp;
   Handler h = new Handler(Looper.getMainLooper());
   boolean busy = false, scoOn = false, triedPhone = false;
+  boolean live = false; int misses = 0; Button liveBtn;
+  final java.util.concurrent.CopyOnWriteArrayList<String[]> hist = new java.util.concurrent.CopyOnWriteArrayList<>();
 
   @Override protected void onCreate(Bundle b) {
     super.onCreate(b);
     am = (AudioManager) getSystemService(AUDIO_SERVICE);
     sp = getSharedPreferences("dt", MODE_PRIVATE);
-    tts = new TextToSpeech(this, s -> { if (s == TextToSpeech.SUCCESS) tts.setLanguage(Locale.US); });
+    tts = new TextToSpeech(this, s -> { if (s == TextToSpeech.SUCCESS) { tts.setLanguage(Locale.US); tts.setOnUtteranceProgressListener(new android.speech.tts.UtteranceProgressListener() { public void onStart(String id) {} public void onDone(String id) { onSpoken(); } public void onError(String id) { onSpoken(); } }); } });
     LinearLayout root = new LinearLayout(this);
     root.setOrientation(LinearLayout.VERTICAL); root.setPadding(40, 80, 40, 40); root.setBackgroundColor(0xFF0B1220);
     keyBox = new EditText(this); keyBox.setHint("Gemini API key"); keyBox.setHintTextColor(0xFF8899AA); keyBox.setTextColor(0xFFFFFFFF);
@@ -42,7 +44,9 @@ public class MainActivity extends Activity {
     talk.setOnClickListener(v -> tap());
     out = new TextView(this); out.setTextColor(0xFFDDE6F0); out.setTextSize(18);
     ScrollView sv = new ScrollView(this); sv.addView(out); sv.setLayoutParams(new LinearLayout.LayoutParams(-1, 0, 1f));
-    root.addView(keyBox); root.addView(save); root.addView(talk); root.addView(sv);
+    root.addView(keyBox); root.addView(save); liveBtn = new Button(this); liveBtn.setText("LIVE MODE: OFF");
+    liveBtn.setOnClickListener(v -> { if (live) { setLive(false); tts.stop(); } else { setLive(true); tap(); } });
+    root.addView(talk); root.addView(liveBtn); root.addView(sv);
     setContentView(root);
   }
 
@@ -94,7 +98,7 @@ public class MainActivity extends Activity {
   void beep() { try { new ToneGenerator(AudioManager.STREAM_MUSIC, 80).startTone(ToneGenerator.TONE_PROP_BEEP, 150); } catch (Exception e) {} }
 
   void listen() {
-    if (!SpeechRecognizer.isRecognitionAvailable(this)) { releaseRoute(); busy = false; say("Speech recognition is not available."); return; }
+    if (!SpeechRecognizer.isRecognitionAvailable(this)) { releaseRoute(); busy = false; setLive(false); say("Speech recognition is not available."); return; }
     if (sr != null) sr.destroy();
     sr = SpeechRecognizer.createSpeechRecognizer(this);
     sr.setRecognitionListener(new RecognitionListener() {
@@ -107,13 +111,13 @@ public class MainActivity extends Activity {
       public void onEvent(int t, Bundle b) {}
       public void onError(int e) {
         if (scoOn && !triedPhone) { triedPhone = true; releaseRoute(); log("Headphone mic failed, using phone."); h.postDelayed(MainActivity.this::listen, 300); }
-        else { releaseRoute(); busy = false; say("I did not catch that."); }
+        else { releaseRoute(); busy = false; if (live) { if (++misses >= 3) { setLive(false); say("Live mode off."); } else h.postDelayed(MainActivity.this::start, 500); } else say("I did not catch that."); }
       }
       public void onResults(Bundle b) {
         releaseRoute(); busy = false;
         ArrayList<String> r = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
         if (r == null || r.isEmpty()) { say("I did not catch that."); return; }
-        log("You: " + r.get(0)); handle(r.get(0));
+        misses = 0; log("You: " + r.get(0)); handle(r.get(0));
       }
     });
     Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
@@ -124,6 +128,7 @@ public class MainActivity extends Activity {
   }
 
   void handle(String q) {
+    if (live && q.toLowerCase(Locale.US).trim().matches("(stop listening|end conversation|stop live mode|turn off live mode|goodbye|good bye|that.?s all)")) { setLive(false); say("Okay, live mode off."); return; }
     Matcher m = Pattern.compile("^(get )?(directions to|navigate to|take me to|drive to) (.+)$").matcher(q.toLowerCase(Locale.US).trim());
     if (m.find()) {
       String d = m.group(3); say("Navigating to " + d);
@@ -137,8 +142,51 @@ public class MainActivity extends Activity {
       }, 1800);
       return;
     }
+    String low = q.toLowerCase(Locale.US).trim();
+    if (low.matches("(pause|stop)( the)?( music| song)?")) { media(android.view.KeyEvent.KEYCODE_MEDIA_PAUSE); say("Paused"); return; }
+    if (low.matches("(resume|play)( the)?( music| song)?")) { media(android.view.KeyEvent.KEYCODE_MEDIA_PLAY); say("Playing"); return; }
+    if (low.matches("(next|skip)( the)?( song| track)?")) { media(android.view.KeyEvent.KEYCODE_MEDIA_NEXT); say("Next"); return; }
+    if (low.matches("(previous|go back|last)( song| track)?")) { media(android.view.KeyEvent.KEYCODE_MEDIA_PREVIOUS); say("Previous"); return; }
+    Matcher pm = Pattern.compile("^(please )?(play|put on) (.+?)( on (youtube )?music)?$").matcher(low);
+    if (pm.find()) { String song = pm.group(3); say("Playing " + song); h.postDelayed(() -> playMusic(song), 1800); return; }
     new Thread(() -> { String r = gemini(q); h.post(() -> say(r)); }).start();
   }
+
+  void media(int k) {
+    am.dispatchMediaKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, k));
+    am.dispatchMediaKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, k));
+  }
+
+  void playMusic(String song) {
+    String pkg = "com.google.android.apps.youtube.music";
+    try {
+      Intent i = new Intent(android.provider.MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH);
+      i.setPackage(pkg);
+      i.putExtra(android.provider.MediaStore.EXTRA_MEDIA_FOCUS, "vnd.android.cursor.item/*");
+      i.putExtra(android.app.SearchManager.QUERY, song);
+      i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+      startActivity(i);
+    } catch (Exception e) {
+      try {
+        Intent w = new Intent(Intent.ACTION_VIEW, Uri.parse("https://music.youtube.com/search?q=" + Uri.encode(song)));
+        w.setPackage(pkg); w.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); startActivity(w);
+      } catch (Exception e2) { log("YouTube Music is not installed."); }
+    }
+  }
+
+  void onSpoken() { h.post(() -> { if (live && !busy && !sp.getString("key", "").isEmpty()) h.postDelayed(this::start, 500); }); }
+
+  void setLive(boolean on) {
+    live = on; misses = 0; hist.clear();
+    h.post(() -> {
+      liveBtn.setText(on ? "LIVE MODE: ON (tap to stop)" : "LIVE MODE: OFF");
+      if (on) getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+      else getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    });
+    if (!on) { try { if (sr != null) sr.cancel(); } catch (Exception e) {} releaseRoute(); busy = false; }
+  }
+
+  @Override protected void onStop() { super.onStop(); if (live) setLive(false); }
 
   void say(String t) { log("AI: " + t); tts.speak(t, TextToSpeech.QUEUE_FLUSH, null, "dt"); }
 
@@ -149,7 +197,10 @@ public class MainActivity extends Activity {
       try {
         JSONObject b = new JSONObject();
         b.put("system_instruction", new JSONObject().put("parts", new JSONArray().put(new JSONObject().put("text", SYS))));
-        b.put("contents", new JSONArray().put(new JSONObject().put("parts", new JSONArray().put(new JSONObject().put("text", q)))));
+        JSONArray cs = new JSONArray();
+        for (String[] t : hist) cs.put(new JSONObject().put("role", t[0]).put("parts", new JSONArray().put(new JSONObject().put("text", t[1]))));
+        cs.put(new JSONObject().put("role", "user").put("parts", new JSONArray().put(new JSONObject().put("text", q))));
+        b.put("contents", cs);
         b.put("generationConfig", new JSONObject().put("thinkingConfig", new JSONObject().put("thinkingBudget", 0)));
         HttpURLConnection c = (HttpURLConnection) new URL("https://generativelanguage.googleapis.com/v1beta/models/" + m + ":generateContent?key=" + key).openConnection();
         c.setConnectTimeout(15000); c.setReadTimeout(20000); c.setRequestMethod("POST");
@@ -161,7 +212,9 @@ public class MainActivity extends Activity {
         if (code == 503 || code == 429) { Thread.sleep(1500); continue; }
         if (code == 400 || code == 403) return "Your Gemini key was rejected.";
         if (code >= 400) return "Google returned error " + code;
-        return new JSONObject(sb.toString()).getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts").getJSONObject(0).getString("text");
+        String ans = new JSONObject(sb.toString()).getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts").getJSONObject(0).getString("text");
+        hist.add(new String[]{"user", q}); hist.add(new String[]{"model", ans}); while (hist.size() > 12) hist.remove(0);
+        return ans;
       } catch (Exception e) {}
     }
     return "Sorry, I could not get an answer.";
